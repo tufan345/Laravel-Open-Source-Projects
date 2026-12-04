@@ -1,66 +1,269 @@
-
-# Azure DevOps CI Pipeline for Laravel 5.4
+# Azure DevOps CI/CD pipeline for Laravel 5.4 (PHP 7.4)
+#
+# Flow:
+#   PR to master  -> Build (lint, composer, PHPUnit, front-end assets)
+#   push to master -> Build -> Package -> Dev -> Staging -> Production
+#
+# One-time setup in Azure DevOps (see the notes at the bottom of this file):
+#   * an ARM service connection        -> variable azureServiceConnection
+#   * three Environments (laravel-dev, laravel-staging, laravel-prod);
+#     add Approvals & checks to laravel-prod (and staging if wanted)
+#   * three Azure App Services (Linux, PHP) -> parameter "environments" below
 
 trigger:
-  - master
+  branches:
+    include:
+      - master
+  paths:
+    exclude:
+      - README.md
 
 pr:
-  - master
+  branches:
+    include:
+      - master
+
+parameters:
+  # One entry per deployment stage. Edit appName / environment to match your Azure resources.
+  - name: environments
+    type: object
+    default:
+      - name: Dev
+        displayName: 'Deploy to Dev'
+        environment: laravel-dev
+        appName: myapp-laravel-dev
+        dependsOn: Package
+      - name: Staging
+        displayName: 'Deploy to Staging'
+        environment: laravel-staging
+        appName: myapp-laravel-staging
+        dependsOn: Dev
+      - name: Production
+        displayName: 'Deploy to Production'
+        environment: laravel-prod
+        appName: myapp-laravel-prod
+        dependsOn: Staging
+  # Run `php artisan migrate --force` on app start-up after deploy.
+  - name: runMigrations
+    type: boolean
+    default: true
+
+variables:
+  COMPOSER_ALLOW_SUPERUSER: 1
+  COMPOSER_CACHE_DIR: $(Pipeline.Workspace)/.composer-cache
+  azureServiceConnection: 'azure-service-connection'   # name of your ARM service connection
+  artifactName: laravel-app
+  isDeployBranch: $[and(eq(variables['Build.SourceBranch'], 'refs/heads/master'), ne(variables['Build.Reason'], 'PullRequest'))]
 
 pool:
   vmImage: ubuntu-22.04
 
-# Use a fixed PHP version instead of the agent's default PHP
-container:
-  image: php:7.4-cli-bullseye
-  options: --user 0:0
+resources:
+  containers:
+    # Fixed PHP version instead of the agent's default PHP
+    - container: php74
+      image: php:7.4-cli-bullseye
+      options: --user 0:0
 
-variables:
-  COMPOSER_ALLOW_SUPERUSER: 1
+stages:
 
-steps:
+# ---------------------------------------------------------------------------
+# CI: lint, install dependencies, run tests, build front-end assets
+# ---------------------------------------------------------------------------
+- stage: Build
+  displayName: 'Build & Test'
+  jobs:
 
-  # 1. Install required PHP extensions
-  - script: |
-      apt-get update
-      apt-get install -y git unzip curl libzip-dev libxml2-dev
-      docker-php-ext-install pdo_mysql pdo_sqlite mbstring xml zip
-    displayName: 'Install PHP Extensions'
+    - job: Test
+      displayName: 'PHP lint & PHPUnit'
+      container: php74
+      steps:
+        - script: |
+            apt-get update
+            apt-get install -y --no-install-recommends git unzip curl zip libzip-dev
+            # mbstring, xml, pdo_sqlite are already compiled into the php image
+            docker-php-ext-install pdo_mysql zip
+          displayName: 'Install system packages & PHP extensions'
 
-  # 2. Install Composer 2.2 LTS
-  - script: |
-      php -v
-      curl -sS https://getcomposer.org/installer -o composer-setup.php
-      php composer-setup.php --version=2.2.24 --install-dir=/usr/local/bin --filename=composer
-      rm composer-setup.php
-      composer --version
-    displayName: 'Configure PHP and Composer'
+        - script: |
+            php -v
+            curl -sS https://getcomposer.org/installer -o composer-setup.php
+            php composer-setup.php --version=2.2.24 --install-dir=/usr/local/bin --filename=composer
+            rm composer-setup.php
+            composer --version
+          displayName: 'Install Composer 2.2 LTS'
 
-  # 3. Prepare Laravel environment
-  - script: |
-      cp .env.example .env
-      php -v
-      composer validate --no-check-publish
-    displayName: 'Prepare Laravel Environment'
+        - task: Cache@2
+          displayName: 'Cache Composer packages'
+          inputs:
+            key: 'composer | "$(Agent.OS)" | composer.lock'
+            restoreKeys: |
+              composer | "$(Agent.OS)"
+            path: $(COMPOSER_CACHE_DIR)
 
-  # 4. Install dependencies
-  - script: |
-      composer install --no-interaction --prefer-dist --no-progress --no-scripts
-    displayName: 'Install Composer Dependencies'
+        - script: |
+            cp .env.example .env
+            composer validate --no-check-publish
+            composer install --no-interaction --prefer-dist --no-progress --no-scripts
+          displayName: 'Validate & install Composer dependencies'
 
-  # 5. Generate Laravel application key
-  - script: |
-      php artisan key:generate --force
-      php artisan --version
-    displayName: 'Laravel Application Validation'
+        - script: |
+            find app routes config database -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
+          displayName: 'PHP syntax check'
 
-  # 6. Execute unit tests
-  - script: |
-      if [ -x vendor/bin/phpunit ]; then
-        vendor/bin/phpunit
-      else
-        echo "PHPUnit is not installed. Skipping tests."
-      fi
-    displayName: 'Run PHPUnit Tests'
+        - script: |
+            php artisan key:generate --force
+            php artisan --version
+          displayName: 'Laravel application validation'
 
+        - script: |
+            if [ -x vendor/bin/phpunit ]; then
+              mkdir -p $(Build.ArtifactStagingDirectory)/test-results
+              vendor/bin/phpunit --log-junit $(Build.ArtifactStagingDirectory)/test-results/phpunit.xml
+            else
+              echo "##vso[task.logissue type=error]PHPUnit is not installed."
+              exit 1
+            fi
+          displayName: 'Run PHPUnit tests'
 
+        - task: PublishTestResults@2
+          displayName: 'Publish test results'
+          condition: succeededOrFailed()
+          inputs:
+            testResultsFormat: JUnit
+            testResultsFiles: '$(Build.ArtifactStagingDirectory)/test-results/phpunit.xml'
+            testRunTitle: 'PHPUnit'
+            failTaskOnFailedTests: true
+
+    - job: Assets
+      displayName: 'Build front-end assets (Laravel Mix)'
+      steps:
+        # laravel-mix 1.x / webpack 2 need an older Node
+        - task: NodeTool@0
+          displayName: 'Use Node 10.x'
+          inputs:
+            versionSpec: '10.x'
+
+        - task: Cache@2
+          displayName: 'Cache npm packages'
+          inputs:
+            key: 'npm | "$(Agent.OS)" | package.json'
+            restoreKeys: |
+              npm | "$(Agent.OS)"
+            path: $(Pipeline.Workspace)/.npm
+
+        - script: npm install --no-audit --no-fund --cache $(Pipeline.Workspace)/.npm
+          displayName: 'npm install'
+
+        - script: npm run production
+          displayName: 'npm run production'
+
+        - publish: $(System.DefaultWorkingDirectory)/public
+          artifact: assets
+          displayName: 'Publish compiled assets'
+
+# ---------------------------------------------------------------------------
+# Package: production-ready zip (no dev deps, compiled assets, no secrets)
+# ---------------------------------------------------------------------------
+- stage: Package
+  displayName: 'Package'
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables.isDeployBranch, true))
+  jobs:
+    - job: Package
+      displayName: 'Create deployment package'
+      container: php74
+      steps:
+        - script: |
+            apt-get update
+            apt-get install -y --no-install-recommends git unzip curl zip libzip-dev
+            docker-php-ext-install pdo_mysql zip
+            curl -sS https://getcomposer.org/installer -o composer-setup.php
+            php composer-setup.php --version=2.2.24 --install-dir=/usr/local/bin --filename=composer
+            rm composer-setup.php
+          displayName: 'Install tooling'
+
+        - task: Cache@2
+          displayName: 'Cache Composer packages'
+          inputs:
+            key: 'composer | "$(Agent.OS)" | composer.lock'
+            restoreKeys: |
+              composer | "$(Agent.OS)"
+            path: $(COMPOSER_CACHE_DIR)
+
+        - script: |
+            composer install --no-dev --no-interaction --prefer-dist --no-progress --no-scripts --optimize-autoloader
+          displayName: 'Install production dependencies'
+
+        - download: current
+          artifact: assets
+          displayName: 'Download compiled assets'
+
+        - script: |
+            cp -R $(Pipeline.Workspace)/assets/. public/
+          displayName: 'Merge compiled assets into public/'
+
+        - script: |
+            mkdir -p $(Build.ArtifactStagingDirectory)/package
+            zip -qr $(Build.ArtifactStagingDirectory)/package/laravel-$(Build.BuildId).zip . \
+              -x '.git/*' 'node_modules/*' 'tests/*' '.env' '.idea/*' 'azure-pipelines.yml' 'Dockerfile' 'phpunit.xml'
+            ls -lh $(Build.ArtifactStagingDirectory)/package
+          displayName: 'Create zip package'
+
+        - publish: $(Build.ArtifactStagingDirectory)/package
+          artifact: $(artifactName)
+          displayName: 'Publish deployment package'
+
+# ---------------------------------------------------------------------------
+# CD: one stage per environment (Dev -> Staging -> Production)
+# Approvals / branch checks are configured on the Environments in Azure DevOps.
+# ---------------------------------------------------------------------------
+- ${{ each env in parameters.environments }}:
+  - stage: ${{ env.name }}
+    displayName: ${{ env.displayName }}
+    dependsOn: ${{ env.dependsOn }}
+    condition: and(succeeded(), eq(variables.isDeployBranch, true))
+    jobs:
+      - deployment: Deploy${{ env.name }}
+        displayName: ${{ env.displayName }}
+        environment: ${{ env.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # The pipeline artifact is downloaded automatically into $(Pipeline.Workspace)/<artifact>
+                - task: AzureWebApp@1
+                  displayName: 'Deploy zip to App Service ${{ env.appName }}'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: webAppLinux
+                    appName: ${{ env.appName }}
+                    package: $(Pipeline.Workspace)/$(artifactName)/*.zip
+                    # Point nginx at /public, cache config, optionally migrate, then reload.
+                    startUpCommand: >-
+                      cp /home/site/wwwroot/nginx-default.conf /etc/nginx/sites-available/default &&
+                      service nginx reload &&
+                      cd /home/site/wwwroot &&
+                      mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache &&
+                      chmod -R 775 storage bootstrap/cache &&
+                      php artisan config:cache
+                      ${{ if eq(parameters.runMigrations, true) }}:
+                        && php artisan migrate --force
+
+                - script: |
+                    echo "Smoke testing https://${{ env.appName }}.azurewebsites.net/"
+                    curl --fail --silent --show-error --location \
+                         --retry 12 --retry-delay 15 --retry-all-errors --max-time 30 \
+                         -o /dev/null -w "HTTP %{http_code}\n" \
+                         https://${{ env.appName }}.azurewebsites.net/
+                  displayName: 'Smoke test'
+
+# ---------------------------------------------------------------------------
+# Notes
+# ---------------------------------------------------------------------------
+# App settings (Azure Portal > App Service > Configuration) per environment:
+#   APP_ENV, APP_KEY (php artisan key:generate --show), APP_DEBUG=false, APP_URL,
+#   DB_CONNECTION / DB_HOST / DB_PORT / DB_DATABASE / DB_USERNAME / DB_PASSWORD,
+#   CACHE_DRIVER, SESSION_DRIVER, QUEUE_DRIVER, MAIL_* ...
+#   Never commit .env; Laravel reads these as environment variables.
+# The App Service stack should be PHP 7.4 (Linux). Laravel 5.4 does not run on PHP 8.
