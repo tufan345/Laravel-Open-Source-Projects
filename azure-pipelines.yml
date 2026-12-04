@@ -1,26 +1,66 @@
-# PHP
-# Test and package your PHP project.
-# Add steps that run tests, save build artifacts, deploy, and more:
-# https://docs.microsoft.com/azure/devops/pipelines/languages/php
+
+# Azure DevOps CI Pipeline for Laravel 5.4
 
 trigger:
-- master
+  - master
+
+pr:
+  - master
 
 pool:
-  vmImage: ubuntu-latest
+  vmImage: ubuntu-22.04
+
+# Use a fixed PHP version instead of the agent's default PHP
+container:
+  image: php:7.4-cli-bullseye
+  options: --user 0:0
 
 variables:
-  phpVersion: 7.4
+  COMPOSER_ALLOW_SUPERUSER: 1
 
 steps:
-- script: |
-    sudo update-alternatives --set php /usr/bin/php$(phpVersion)
-    sudo update-alternatives --set phar /usr/bin/phar$(phpVersion)
-    sudo update-alternatives --set phpdbg /usr/bin/phpdbg$(phpVersion)
-    sudo update-alternatives --set php-cgi /usr/bin/php-cgi$(phpVersion)
-    sudo update-alternatives --set phar.phar /usr/bin/phar.phar$(phpVersion)
-    php -version
-  displayName: 'Use PHP version $(phpVersion)'
 
-- script: composer install --no-interaction --prefer-dist
-  displayName: 'composer install'
+  # 1. Install required PHP extensions
+  - script: |
+      apt-get update
+      apt-get install -y git unzip curl libzip-dev libxml2-dev
+      docker-php-ext-install pdo_mysql pdo_sqlite mbstring xml zip
+    displayName: 'Install PHP Extensions'
+
+  # 2. Install Composer 2.2 LTS
+  - script: |
+      php -v
+      curl -sS https://getcomposer.org/installer -o composer-setup.php
+      php composer-setup.php --version=2.2.24 --install-dir=/usr/local/bin --filename=composer
+      rm composer-setup.php
+      composer --version
+    displayName: 'Configure PHP and Composer'
+
+  # 3. Prepare Laravel environment
+  - script: |
+      cp .env.example .env
+      php -v
+      composer validate --no-check-publish
+    displayName: 'Prepare Laravel Environment'
+
+  # 4. Install dependencies
+  - script: |
+      composer install --no-interaction --prefer-dist --no-progress --no-scripts
+    displayName: 'Install Composer Dependencies'
+
+  # 5. Generate Laravel application key
+  - script: |
+      php artisan key:generate --force
+      php artisan --version
+    displayName: 'Laravel Application Validation'
+
+  # 6. Execute unit tests
+  - script: |
+      if [ -x vendor/bin/phpunit ]; then
+        vendor/bin/phpunit
+      else
+        echo "PHPUnit is not installed. Skipping tests."
+      fi
+    displayName: 'Run PHPUnit Tests'
+
+
